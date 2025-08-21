@@ -1,3 +1,5 @@
+pub use nvim_rs;
+
 use futures::io::AsyncWrite;
 use nvim_rs::{Neovim, Value};
 use std::marker::PhantomData;
