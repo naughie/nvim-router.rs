@@ -1,0 +1,20 @@
+[package]
+name = "nvim-router"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Naughie <masaton@naughie.com>"]
+description = "Routing Neovim rpc calls by namespacing"
+repository = "https://github.com/naughie/nvim-router.rs"
+
+include = ["src/", "LICENSE", "README.md"]
+
+
+[features]
+default = ["tokio"]
+tokio = ["nvim-rs/use_tokio"]
+
+[dependencies]
+# nvim-rs = { version = "0.9", features = ["use_tokio"] }
+nvim-rs = { git = "https://github.com/KillTheMule/nvim-rs", rev = "4c85d61cc6fadc64fb67d8eb46e908f5a8723396" }
+futures = "0.3"
