@@ -50,7 +50,7 @@ impl<W, T: Clone> Clone for Router<W, T> {
 }
 
 fn parse_namespace(name: &str) -> (&str, &str) {
-    name.split_once("::").unwrap_or((name, ""))
+    name.rsplit_once("::").unwrap_or((name, ""))
 }
 
 macro_rules! _impl_handler_for_router {
