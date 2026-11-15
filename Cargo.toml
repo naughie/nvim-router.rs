@@ -2,12 +2,12 @@
 name = "nvim-router"
 version = "0.1.1"
 edition = "2024"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 authors = ["Naughie <masaton@naughie.com>"]
 description = "Routing Neovim rpc calls by namespacing"
 repository = "https://github.com/naughie/nvim-router.rs"
 
-include = ["src/", "LICENSE", "README.md"]
+include = ["src/", "LICENSE-MIT", "LICENSE-APACHE", "README.md"]
 
 
 [features]
