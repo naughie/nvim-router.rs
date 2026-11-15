@@ -1,6 +1,6 @@
 [package]
 name = "nvim-router"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Naughie <masaton@naughie.com>"]
@@ -9,10 +9,7 @@ repository = "https://github.com/naughie/nvim-router.rs"
 
 include = ["src/", "LICENSE-MIT", "LICENSE-APACHE", "README.md"]
 
-
 [features]
-default = ["tokio"]
-tokio = []
 
 [dependencies]
 nvim-rpc-plugin = "0.1.2"
