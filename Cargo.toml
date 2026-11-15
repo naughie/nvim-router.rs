@@ -12,9 +12,8 @@ include = ["src/", "LICENSE", "README.md"]
 
 [features]
 default = ["tokio"]
-tokio = ["nvim-rs/use_tokio"]
+tokio = []
 
 [dependencies]
-# nvim-rs = { version = "0.9", features = ["use_tokio"] }
-nvim-rs = { git = "https://github.com/KillTheMule/nvim-rs", rev = "4c85d61cc6fadc64fb67d8eb46e908f5a8723396" }
-futures = "0.3"
+nvim-rpc-plugin = "0.1.2"
+tokio = { version = "1", features = ["io-util"] }

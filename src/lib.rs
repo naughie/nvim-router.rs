@@ -1,32 +1,58 @@
-pub use nvim_rs;
+pub mod prelude;
 
-use futures::io::AsyncWrite;
-use nvim_rs::{Neovim, Value};
+use prelude::rpc;
+use rpc::{Array, IntoResponse, Neovim};
+use tokio::io::AsyncWrite;
+
 use std::marker::PhantomData;
 
-mod args;
-pub use args::RpcArgs;
+mod dispatch;
 
-pub trait NeovimWriter: AsyncWrite + Send + Sync + Unpin + 'static {}
+mod dispatch_outcome;
+pub use dispatch_outcome::DispatchOutcome;
 
-impl<T: AsyncWrite + Send + Sync + Unpin + 'static> NeovimWriter for T {}
+pub trait Params: Sized + Send {
+    fn from_params(params: Array) -> Self;
+}
+
+impl Params for Array {
+    fn from_params(params: Array) -> Self {
+        params
+    }
+}
+
+impl Params for () {
+    fn from_params(_: Array) -> Self {}
+}
+
+impl<T: rpc::FromParams> Params for Result<T, rpc::DecodeError> {
+    fn from_params(params: Array) -> Self {
+        <T as rpc::FromParams>::from_params(params)
+    }
+}
+
+pub trait NeovimWriter: AsyncWrite + Send + Unpin + 'static {}
+
+impl<T: AsyncWrite + Send + Unpin + 'static> NeovimWriter for T {}
 
 pub trait NeovimHandler<W: NeovimWriter>: Send + Sync + Clone + 'static {
+    type Request: Params;
+    type Response: IntoResponse;
+    type Notification: Params;
+
     fn new() -> Self;
 
     fn handle_request(
         &self,
-        _name: &str,
-        _args: RpcArgs,
-        _neovim: Neovim<W>,
-    ) -> impl Future<Output = Result<Value, Value>> + Send {
-        async { Err(Value::from("Not implemented")) }
-    }
+        name: &str,
+        params: Self::Request,
+        neovim: Neovim<W>,
+    ) -> impl Future<Output = Self::Response> + Send;
 
     fn handle_notify(
         &self,
         _name: &str,
-        _args: RpcArgs,
+        _params: Self::Notification,
         _neovim: Neovim<W>,
     ) -> impl Future<Output = ()> + Send {
         async {}
@@ -37,7 +63,13 @@ pub trait Namespace: Send + Sync + Clone + 'static {
     const NS: &str;
 }
 
-pub struct Router<W, T>(PhantomData<W>, T);
+pub struct Router<W, T>(PhantomData<fn(W)>, T);
+
+impl<W, T> Router<W, T> {
+    pub fn new(inner: T) -> Self {
+        Self(PhantomData, inner)
+    }
+}
 
 impl<W, T: Clone> Clone for Router<W, T> {
     fn clone(&self) -> Self {
@@ -49,76 +81,91 @@ impl<W, T: Clone> Clone for Router<W, T> {
     }
 }
 
-fn parse_namespace(name: &str) -> (&str, &str) {
-    name.rsplit_once("::").unwrap_or((name, ""))
-}
-
 macro_rules! _impl_handler_for_router {
-    ($( ($idx:tt, $ns:ident, $handler:ident), )*) => {
-        impl<W, $( $ns, $handler, )* > Router<W, ( $( ($ns, $handler), )* )> {
-            pub fn new(inner: ( $( ($ns, $handler), )* )) -> Self {
-                Self(PhantomData, inner)
+    (($first_idx:tt, $first_lifetime:lifetime, $first_ns:ident, $first_handler:ident), $( ($idx:tt, $lifetime:lifetime, $ns:ident, $handler:ident), )*) => {
+        impl<$first_lifetime, $( $lifetime, )* W, $first_ns, $first_handler, $( $ns, $handler, )*> dispatch::Dispatch<W>
+            for (&$first_lifetime ($first_ns, $first_handler), $( &$lifetime ($ns, $handler), )*)
+        where
+            W: NeovimWriter,
+            $first_ns: Namespace,
+            $first_handler: NeovimHandler<W>,
+            $( $ns: Namespace, $handler: NeovimHandler<W>, )*
+        {
+            type Outcome = DispatchOutcome<
+                $first_handler::Response,
+                <($( &$lifetime ($ns, $handler), )*) as dispatch::Dispatch<W>>::Outcome,
+            >;
+
+            async fn request(
+                &self,
+                method: Option<(&str, &str)>,
+                params: Array,
+                nvim: Neovim<W>,
+            ) -> Self::Outcome {
+                dispatch::route_request::<W, $first_ns, $first_handler, _>(
+                    &self.0.1, ($( self.$idx, )*), method, params, nvim,
+                ).await
+            }
+
+            async fn notify(
+                &self,
+                method: Option<(&str, &str)>,
+                params: Array,
+                nvim: Neovim<W>,
+            ) {
+                dispatch::route_notification::<W, $first_ns, $first_handler, _>(
+                    &self.0.1, ($( self.$idx, )*), method, params, nvim,
+                ).await;
             }
         }
 
-        impl<W, $( $ns, $handler, )* > nvim_rs::Handler for Router<W, ( $( ($ns, $handler), )* )>
-            where
-                W: NeovimWriter,
-                $(
-                    $ns: Namespace,
-                    $handler: NeovimHandler<W>,
-                )*
+        impl<W, $first_ns, $first_handler, $( $ns, $handler, )*> rpc::Handler<W>
+            for Router<W, (($first_ns, $first_handler), $( ($ns, $handler), )*)>
+        where
+            W: NeovimWriter,
+            $first_ns: Namespace,
+            $first_handler: NeovimHandler<W>,
+            $( $ns: Namespace, $handler: NeovimHandler<W>, )*
         {
-            type Writer = W;
+            type Request = Array;
+            type Response = <(
+                &'static ($first_ns, $first_handler), $( &'static ($ns, $handler), )*
+            ) as dispatch::Dispatch<W>>::Outcome;
+            type Notification = Array;
 
-            async fn handle_request(
+            async fn on_request(
                 &self,
-                name: String,
-                args: Vec<Value>,
-                neovim: Neovim<Self::Writer>,
-            ) -> Result<Value, Value> {
-                let (ns, name) = parse_namespace(&name);
-                let args = RpcArgs::from_args(args);
-
-                $(
-                    if ns == <$ns as Namespace>::NS {
-                        let handler = &self.1.$idx.1;
-                        return <$handler as NeovimHandler<W>>::handle_request(handler, name, args, neovim).await;
-                    }
-                )*
-
-                Ok(Value::Nil)
+                method: &[u8],
+                params: Array,
+                nvim: Neovim<W>,
+            ) -> Self::Response {
+                dispatch::request(
+                    (&self.1.$first_idx, $( &self.1.$idx, )*), method, params, nvim,
+                ).await
             }
 
-            async fn handle_notify(&self, name: String, args: Vec<Value>, neovim: Neovim<Self::Writer>) {
-                let (ns, name) = parse_namespace(&name);
-                let args = RpcArgs::from_args(args);
-
-                $(
-                    if ns == <$ns as Namespace>::NS {
-                        let handler = &self.1.$idx.1;
-                        <$handler as NeovimHandler<W>>::handle_notify(handler, name, args, neovim).await;
-                        return;
-                    }
-                )*
+            async fn on_notification(&self, method: &[u8], params: Array, nvim: Neovim<W>) {
+                dispatch::notify(
+                    (&self.1.$first_idx, $( &self.1.$idx, )*), method, params, nvim,
+                ).await;
             }
         }
     };
 }
 
-_impl_handler_for_router! { (0, N0, T0), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), (10, N10, T10), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), (10, N10, T10), (11, N11, T11), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), (10, N10, T10), (11, N11, T11), (12, N12, T12), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), (10, N10, T10), (11, N11, T11), (12, N12, T12), (13, N13, T13), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), (10, N10, T10), (11, N11, T11), (12, N12, T12), (13, N13, T13), (14, N14, T14), }
-_impl_handler_for_router! { (0, N0, T0), (1, N1, T1), (2, N2, T2), (3, N3, T3), (4, N4, T4), (5, N5, T5), (6, N6, T6), (7, N7, T7), (8, N8, T8), (9, N9, T9), (10, N10, T10), (11, N11, T11), (12, N12, T12), (13, N13, T13), (14, N14, T14), (15, N15, T15), }
+_impl_handler_for_router! { (0, 't0, N0, T0), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), (10, 't10, N10, T10), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), (10, 't10, N10, T10), (11, 't11, N11, T11), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), (10, 't10, N10, T10), (11, 't11, N11, T11), (12, 't12, N12, T12), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), (10, 't10, N10, T10), (11, 't11, N11, T11), (12, 't12, N12, T12), (13, 't13, N13, T13), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), (10, 't10, N10, T10), (11, 't11, N11, T11), (12, 't12, N12, T12), (13, 't13, N13, T13), (14, 't14, N14, T14), }
+_impl_handler_for_router! { (0, 't0, N0, T0), (1, 't1, N1, T1), (2, 't2, N2, T2), (3, 't3, N3, T3), (4, 't4, N4, T4), (5, 't5, N5, T5), (6, 't6, N6, T6), (7, 't7, N7, T7), (8, 't8, N8, T8), (9, 't9, N9, T9), (10, 't10, N10, T10), (11, 't11, N11, T11), (12, 't12, N12, T12), (13, 't13, N13, T13), (14, 't14, N14, T14), (15, 't15, N15, T15), }
