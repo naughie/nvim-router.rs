@@ -1,101 +1,68 @@
-use crate::rpc::mp::encode::primitive::Nil;
-use crate::rpc::{Array, IntoResponse, Neovim};
-use crate::{DispatchOutcome, Namespace, NeovimHandler, NeovimWriter, Params};
+use crate::{DispatchOutcome, NeovimHandler, NeovimWriter};
 
-use std::convert::Infallible;
+use nvim_rpc_plugin::mp::encode::primitive::Nil;
+use nvim_rpc_plugin::{Array, IntoResponse, Neovim};
 
-pub trait Dispatch<W: NeovimWriter>: Send + Sync {
+pub trait Route<W: NeovimWriter>: Send + Sync + 'static {
     type Outcome: IntoResponse;
 
     fn request(
         &self,
         method: Option<(&str, &str)>,
-        params: Array,
+        args: Array,
         nvim: Neovim<W>,
     ) -> impl Future<Output = Self::Outcome> + Send;
 
     fn notify(
         &self,
         method: Option<(&str, &str)>,
-        params: Array,
+        args: Array,
         nvim: Neovim<W>,
     ) -> impl Future<Output = ()> + Send;
 }
 
-impl<W: NeovimWriter> Dispatch<W> for () {
-    type Outcome = Result<Nil, Infallible>;
+impl<W: NeovimWriter> Route<W> for () {
+    type Outcome = Result<Nil, &'static str>;
 
     async fn request(&self, _: Option<(&str, &str)>, _: Array, _: Neovim<W>) -> Self::Outcome {
-        Ok(Nil)
+        Err("Unknown RPC namespace")
     }
 
     async fn notify(&self, _: Option<(&str, &str)>, _: Array, _: Neovim<W>) {}
 }
 
-pub(super) async fn route_request<W, N, H, T>(
-    handler: &H,
-    remaining: T,
-    method: Option<(&str, &str)>,
-    params: Array,
-    nvim: Neovim<W>,
-) -> DispatchOutcome<H::Response, T::Outcome>
+impl<W, H, T> Route<W> for (&'static str, H, T)
 where
     W: NeovimWriter,
-    N: Namespace,
     H: NeovimHandler<W>,
-    T: Dispatch<W>,
+    T: Route<W>,
 {
-    if let Some((ns, name)) = method
-        && ns == N::NS
-    {
-        let params = H::Request::from_params(params);
-        DispatchOutcome::MatchedNamespace(handler.handle_request(name, params, nvim).await)
-    } else {
-        DispatchOutcome::RemainingNamespaces(remaining.request(method, params, nvim).await)
+    type Outcome = DispatchOutcome<H::Response, T::Outcome>;
+
+    async fn request(
+        &self,
+        method: Option<(&str, &str)>,
+        args: Array,
+        nvim: Neovim<W>,
+    ) -> Self::Outcome {
+        let (namespace, handler, remaining) = self;
+        if let Some((ns, name)) = method
+            && ns == *namespace
+        {
+            DispatchOutcome::MatchedNamespace(handler.handle_request(name, args, nvim).await)
+        } else {
+            DispatchOutcome::RemainingNamespaces(remaining.request(method, args, nvim).await)
+        }
     }
-}
 
-pub(super) async fn route_notification<W, N, H, T>(
-    handler: &H,
-    remaining: T,
-    method: Option<(&str, &str)>,
-    params: Array,
-    nvim: Neovim<W>,
-) where
-    W: NeovimWriter,
-    N: Namespace,
-    H: NeovimHandler<W>,
-    T: Dispatch<W>,
-{
-    if let Some((ns, name)) = method
-        && ns == N::NS
-    {
-        let params = H::Notification::from_params(params);
-        handler.handle_notify(name, params, nvim).await;
-    } else {
-        remaining.notify(method, params, nvim).await;
+    async fn notify(&self, method: Option<(&str, &str)>, args: Array, nvim: Neovim<W>) {
+        let (namespace, handler, remaining) = self;
+        if let Some((ns, name)) = method
+            && ns == *namespace
+        {
+            handler.handle_notify(name, args, nvim).await;
+        } else {
+            remaining.notify(method, args, nvim).await;
+        }
     }
-}
-
-fn method(method: &[u8]) -> Option<(&str, &str)> {
-    let method = std::str::from_utf8(method).ok()?;
-    Some(method.rsplit_once("::").unwrap_or((method, "")))
-}
-
-pub(super) async fn request<W: NeovimWriter, D: Dispatch<W>>(
-    handlers: D,
-    name: &[u8],
-    params: Array,
-    nvim: Neovim<W>,
-) -> D::Outcome {
-    handlers.request(method(name), params, nvim).await
-}
-
-pub(super) async fn notify<W: NeovimWriter, D: Dispatch<W>>(
-    handlers: D,
-    name: &[u8],
-    params: Array,
-    nvim: Neovim<W>,
-) {
-    handlers.notify(method(name), params, nvim).await;
 }

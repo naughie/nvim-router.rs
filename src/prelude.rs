@@ -1,4 +1,4 @@
-pub use crate::{NeovimHandler, NeovimWriter, Params};
+pub use crate::{NeovimHandler, NeovimWriter};
 
 pub use nvim_rpc_plugin as rpc;
 

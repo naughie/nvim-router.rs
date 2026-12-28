@@ -1,5 +1,5 @@
-use crate::rpc::IntoResponse;
-use crate::rpc::mp::encode::Untagged;
+use nvim_rpc_plugin::IntoResponse;
+use nvim_rpc_plugin::mp::encode::Untagged;
 
 pub enum DispatchOutcome<Matched, Remaining> {
     MatchedNamespace(Matched),
